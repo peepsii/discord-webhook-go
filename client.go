@@ -87,6 +87,7 @@ type SendResult struct {
 	Err  error
 }
 
+// sendItem is a single queued message paired with its result channel.
 type sendItem struct {
 	msg    *Message
 	result chan SendResult
@@ -244,6 +245,9 @@ func (c *Client) Stats() ClientStats {
 
 // ── Internal: worker ─────────────────────────────────────────
 
+// worker is the background goroutine that reads from the send queue and
+// processes each item sequentially. It exits when the channel is closed
+// by Close.
 func (c *Client) worker() {
 	defer c.wg.Done()
 	for item := range c.itemCh {
@@ -252,6 +256,8 @@ func (c *Client) worker() {
 	}
 }
 
+// process sends a single queued item through the retry loop, updates stats,
+// and delivers the result on the item's result channel.
 func (c *Client) process(item *sendItem) {
 	resp, err := c.doWithRetries(c.url+"?wait=true", http.MethodPost, item.msg)
 
@@ -278,6 +284,9 @@ func (c *Client) process(item *sendItem) {
 
 // ── Internal: retry loop ─────────────────────────────────────
 
+// doWithRetries executes an HTTP request up to MaxRetries times. It sleeps
+// proactively when rate limited (based on X-RateLimit-* headers), retries
+// on 429 and 5xx responses, and returns the first successful response.
 func (c *Client) doWithRetries(reqURL, method string, msg *Message) (*http.Response, error) {
 	var lastErr error
 	var lastStatus int
@@ -320,6 +329,8 @@ func (c *Client) doWithRetries(reqURL, method string, msg *Message) (*http.Respo
 
 // ── Internal: HTTP requests ──────────────────────────────────
 
+// doRequest dispatches to doMultipart when the message has file attachments,
+// or doJSON otherwise.
 func (c *Client) doRequest(reqURL, method string, msg *Message) (*http.Response, error) {
 	if msg != nil && msg.hasFiles() {
 		return c.doMultipart(reqURL, method, msg)
@@ -327,6 +338,8 @@ func (c *Client) doRequest(reqURL, method string, msg *Message) (*http.Response,
 	return c.doJSON(reqURL, method, msg)
 }
 
+// doJSON sends a request with a JSON body. If msg is nil the body is empty
+// (used for DELETE and GET).
 func (c *Client) doJSON(reqURL, method string, msg *Message) (*http.Response, error) {
 	var body io.Reader
 	if msg != nil {
@@ -346,6 +359,11 @@ func (c *Client) doJSON(reqURL, method string, msg *Message) (*http.Response, er
 	return c.httpClient.Do(req)
 }
 
+// doMultipart sends a request using multipart/form-data encoding. The
+// "payload_json" part contains the serialized message (with attachment
+// metadata), and each file is streamed as a separate part named
+// "files[n]". A pipe is used so that the body is streamed without
+// buffering the entire multipart payload in memory.
 func (c *Client) doMultipart(reqURL, method string, msg *Message) (*http.Response, error) {
 	pr, pw := io.Pipe()
 	writer := multipart.NewWriter(pw)
@@ -353,6 +371,9 @@ func (c *Client) doMultipart(reqURL, method string, msg *Message) (*http.Respons
 	go func() {
 		defer pw.Close()
 
+		// attMeta is the JSON metadata for each file attachment, sent
+		// inside the payload_json part to map file indices to filenames
+		// and descriptions.
 		type attMeta struct {
 			ID          string `json:"id"`
 			Filename    string `json:"filename"`
@@ -443,6 +464,9 @@ func (c *Client) doMultipart(reqURL, method string, msg *Message) (*http.Respons
 	return c.httpClient.Do(req)
 }
 
+// parseRetryAfter reads the JSON body of a 429 response and extracts the
+// "retry_after" field (in seconds). If the body cannot be parsed or the
+// value is non-positive, DefaultWait is returned instead.
 func (c *Client) parseRetryAfter(resp *http.Response) time.Duration {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -474,7 +498,12 @@ type Attachment struct {
 	// Description is optional alt text.
 	Description string `json:"description,omitempty"`
 
-	reader      io.Reader
+	// reader provides the file content. It is unexported so it is not
+	// included in JSON serialization.
+	reader io.Reader
+
+	// shouldClose indicates whether the library should close reader
+	// after the upload completes.
 	shouldClose bool
 }
 

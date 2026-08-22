@@ -2,8 +2,13 @@ package discordwebhook
 
 import "errors"
 
+// errInvalidHex is returned when a hex color string is not a valid 6-digit
+// hexadecimal value (with or without a leading '#').
 var errInvalidHex = errors.New("invalid hex color string")
 
+// parseHexColor converts a hexadecimal color string (e.g. "#FF5733" or "FF5733")
+// to its integer representation. It returns an error if the string is not a
+// valid 6-digit hex value.
 func parseHexColor(s string) (int, error) {
 	if len(s) > 0 && s[0] == '#' {
 		s = s[1:]

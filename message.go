@@ -69,13 +69,19 @@ type AllowedMentions struct {
 	RepliedUser bool `json:"replied_user,omitempty"`
 }
 
-// Message flag constants.
+// Message flag constants. Multiple flags can be combined with bitwise OR.
 const (
-	FlagSuppressEmbeds        = 1 << 2
+	// FlagSuppressEmbeds prevents embeds from being rendered.
+	FlagSuppressEmbeds = 1 << 2
+	// FlagSuppressNotifications suppresses push and desktop notifications
+	// (also known as "silent message").
 	FlagSuppressNotifications = 1 << 12
-	FlagIsComponentV2         = 1 << 15
+	// FlagIsComponentV2 enables the Components V2 layout system.
+	FlagIsComponentV2 = 1 << 15
 )
 
+// MarshalJSON implements json.Marshaler. It uses a type alias to avoid
+// infinite recursion.
 func (m *Message) MarshalJSON() ([]byte, error) {
 	type Alias Message
 	return json.Marshal((*Alias)(m))

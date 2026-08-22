@@ -16,6 +16,9 @@ type rateLimitState struct {
 	resetAt   time.Time
 }
 
+// update parses the X-RateLimit-* headers from a response and stores the
+// remaining request count and reset time. It prefers X-RateLimit-Reset-After
+// (a relative duration) over X-RateLimit-Reset (an absolute Unix timestamp).
 func (r *rateLimitState) update(headers http.Header) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -37,6 +40,9 @@ func (r *rateLimitState) update(headers http.Header) {
 	}
 }
 
+// waitIfNeeded blocks until the rate limit reset time has passed (plus the
+// given buffer) if there are no remaining requests. After waiting, it resets
+// the state so the next request can proceed.
 func (r *rateLimitState) waitIfNeeded(buffer time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -54,6 +60,8 @@ func (r *rateLimitState) waitIfNeeded(buffer time.Duration) {
 	r.resetAt = time.Time{}
 }
 
+// sleep blocks for the given duration if it is positive. It is a no-op for
+// zero or negative durations.
 func (r *rateLimitState) sleep(d time.Duration) {
 	if d > 0 {
 		time.Sleep(d)

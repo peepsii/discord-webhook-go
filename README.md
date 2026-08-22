@@ -1,8 +1,8 @@
 # Discord Webhook Go
 
-[![Go Version](https://img.shields.io/badge/Go-1.19+-blue.svg)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.21+-blue.svg)](https://golang.org)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![GoDoc](https://godoc.org/github.com/peespii/discord-webhook-go?status.svg)](https://godoc.org/github.com/peepsii/discord-webhook-go)
+[![GoDoc](https://godoc.org/github.com/peepsii/discord-webhook-go?status.svg)](https://godoc.org/github.com/peepsii/discord-webhook-go)
 
 ## Overview
 
