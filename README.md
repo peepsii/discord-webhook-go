@@ -218,4 +218,4 @@ All embed setters return `*Embed` for chaining:
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE)
