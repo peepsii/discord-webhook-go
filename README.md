@@ -2,7 +2,6 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.19+-blue.svg)](https://golang.org)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Go Report Card](https://goreportcard.com/badge/github.com/peepsii/discord-webhook-go)](https://goreportcard.com/report/github.com/peepsii/discord-webhook-go)
 [![GoDoc](https://godoc.org/github.com/peespii/discord-webhook-go?status.svg)](https://godoc.org/github.com/peepsii/discord-webhook-go)
 
 ## Overview
