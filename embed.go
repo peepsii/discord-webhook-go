@@ -1,6 +1,6 @@
 package discordwebhook
 
-import "encoding/json"
+import "time"
 
 // Embed represents a Discord rich embed.
 type Embed struct {
@@ -121,11 +121,10 @@ func (e *Embed) SetColorFromHex(hex string) *Embed {
 	return e
 }
 
-// SetTimestamp sets the embed timestamp from any value that implements
-// Format(string) string (e.g. time.Time). The timestamp is formatted as an
-// ISO 8601 string.
-func (e *Embed) SetTimestamp(t interface{ Format(string) string }) *Embed {
-	e.Timestamp = t.Format("2006-01-02T15:04:05.000Z")
+// SetTimestamp sets the embed timestamp. The time is converted to UTC and
+// formatted as an ISO 8601 string.
+func (e *Embed) SetTimestamp(t time.Time) *Embed {
+	e.Timestamp = t.UTC().Format("2006-01-02T15:04:05.000Z07:00")
 	return e
 }
 
@@ -159,9 +158,6 @@ func (e *Embed) SetAuthor(name, url, iconURL string) *Embed {
 // AddField appends a field to the embed (max 25 fields). If inline is true
 // the field renders on the same line as adjacent inline fields.
 func (e *Embed) AddField(name, value string, inline bool) *Embed {
-	if e.Fields == nil {
-		e.Fields = make([]*EmbedField, 0)
-	}
 	e.Fields = append(e.Fields, &EmbedField{Name: name, Value: value, Inline: inline})
 	return e
 }
@@ -171,10 +167,3 @@ func (e *Embed) AddInlineField(name, value string) *Embed { return e.AddField(na
 
 // AddFieldBlock is a convenience wrapper for AddField with inline=false.
 func (e *Embed) AddFieldBlock(name, value string) *Embed { return e.AddField(name, value, false) }
-
-// MarshalJSON implements json.Marshaler. It uses a type alias to avoid
-// infinite recursion.
-func (e *Embed) MarshalJSON() ([]byte, error) {
-	type Alias Embed
-	return json.Marshal((*Alias)(e))
-}

@@ -1,6 +1,14 @@
 package discordwebhook
 
-import "errors"
+import (
+	"errors"
+	"strconv"
+	"time"
+)
+
+// timeNowFunc returns the current time. It is stored as a variable so it can
+// be replaced in tests for deterministic timestamp behavior.
+var timeNowFunc = time.Now
 
 // errInvalidHex is returned when a hex color string is not a valid 6-digit
 // hexadecimal value (with or without a leading '#').
@@ -16,20 +24,9 @@ func parseHexColor(s string) (int, error) {
 	if len(s) != 6 {
 		return 0, errInvalidHex
 	}
-	v := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		v <<= 4
-		switch {
-		case c >= '0' && c <= '9':
-			v |= int(c - '0')
-		case c >= 'a' && c <= 'f':
-			v |= int(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			v |= int(c-'A') + 10
-		default:
-			return 0, errInvalidHex
-		}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return 0, errInvalidHex
 	}
-	return v, nil
+	return int(v), nil
 }

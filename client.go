@@ -1,60 +1,80 @@
 package discordwebhook
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
-	"io"
-	"mime/multipart"
 	"net/http"
-	"net/textproto"
 	"net/url"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+// DefaultUserAgent is the User-Agent header sent when ClientOptions.UserAgent
+// is empty.
+const DefaultUserAgent = "discord-webhook-go/1.0"
+
+var (
+	// ErrClientClosed is returned when sending on a Client after Close.
+	ErrClientClosed = errors.New("discordwebhook: client is closed")
+
+	// ErrNilMessage is returned when a nil *Message is sent.
+	ErrNilMessage = errors.New("discordwebhook: message is nil")
+
+	// ErrInvalidMessageID is returned by Edit, Delete and Get when the
+	// message ID is not a Discord snowflake (a non-empty string of digits).
+	ErrInvalidMessageID = errors.New("discordwebhook: invalid message ID")
+)
+
 // Client sends messages to a single Discord webhook URL.
 // It has an internal queue with a background worker that handles rate limiting,
 // retries, and proxy support automatically.
+//
+// A Client is safe for concurrent use by multiple goroutines.
 type Client struct {
 	httpClient *http.Client
-	url        string
+	baseURL    *url.URL
 	opts       ClientOptions
+	initErr    error
 	rl         rateLimitState
 
-	itemCh chan *sendItem
-	wg     sync.WaitGroup
-	closed atomic.Bool
-	depth  atomic.Int64
+	mu     sync.RWMutex // guards closed and sends on queue
+	closed bool
+	queue  chan *sendItem
+	done   chan struct{}
 
-	statsMu sync.Mutex
-	stats   ClientStats
+	depth       atomic.Int64
+	sent        atomic.Int64
+	failed      atomic.Int64
+	rateLimited atomic.Int64
 }
 
-// ClientOptions configures a Client.
+// ClientOptions configures a Client. Zero values are replaced by the
+// defaults from DefaultClientOptions.
 type ClientOptions struct {
-	// MaxRetries is the maximum retry count on 429 or 5xx responses.
+	// MaxRetries is the maximum retry count on 429, 5xx or network errors.
+	// Zero uses the default (5); a negative value disables retries.
 	MaxRetries int
 
 	// RateLimitBuffer is extra wait time after a rate limit reset.
 	RateLimitBuffer time.Duration
 
-	// DefaultWait is the fallback sleep when Discord gives no retry_after.
+	// DefaultWait is the base backoff when Discord gives no retry_after.
+	// It doubles on each retry, up to MaxBackoff.
 	DefaultWait time.Duration
+
+	// MaxBackoff caps the exponential backoff between retries.
+	MaxBackoff time.Duration
 
 	// HTTPTimeout is the per-request timeout.
 	HTTPTimeout time.Duration
 
 	// QueueBuffer is the size of the internal send queue.
-	// Default: 100
 	QueueBuffer int
 
 	// ProxyURL routes requests through a proxy (http/https/socks5).
+	// An invalid URL makes every request fail with a descriptive error.
 	ProxyURL string
 
 	// UserAgent sent with every request.
@@ -67,21 +87,58 @@ func DefaultClientOptions() ClientOptions {
 		MaxRetries:      5,
 		RateLimitBuffer: 200 * time.Millisecond,
 		DefaultWait:     1 * time.Second,
+		MaxBackoff:      30 * time.Second,
 		HTTPTimeout:     15 * time.Second,
 		QueueBuffer:     100,
-		UserAgent:       "discord-webhook-go/1.0",
+		UserAgent:       DefaultUserAgent,
 	}
+}
+
+// withDefaults fills zero-valued options with their defaults.
+func (o ClientOptions) withDefaults() ClientOptions {
+	d := DefaultClientOptions()
+	switch {
+	case o.MaxRetries == 0:
+		o.MaxRetries = d.MaxRetries
+	case o.MaxRetries < 0:
+		o.MaxRetries = 0
+	}
+	if o.RateLimitBuffer <= 0 {
+		o.RateLimitBuffer = d.RateLimitBuffer
+	}
+	if o.DefaultWait <= 0 {
+		o.DefaultWait = d.DefaultWait
+	}
+	if o.MaxBackoff <= 0 {
+		o.MaxBackoff = d.MaxBackoff
+	}
+	if o.HTTPTimeout <= 0 {
+		o.HTTPTimeout = d.HTTPTimeout
+	}
+	if o.QueueBuffer <= 0 {
+		o.QueueBuffer = d.QueueBuffer
+	}
+	if o.UserAgent == "" {
+		o.UserAgent = d.UserAgent
+	}
+	return o
 }
 
 // ClientStats holds statistics about the client.
 type ClientStats struct {
-	TotalSent        int64
-	TotalFailed      int64
+	// TotalSent counts messages delivered successfully.
+	TotalSent int64
+	// TotalFailed counts messages that could not be delivered.
+	TotalFailed int64
+	// TotalRateLimited counts 429 responses received (including retried ones).
 	TotalRateLimited int64
-	QueueDepth       int64
+	// QueueDepth is the number of messages waiting in the queue.
+	QueueDepth int64
 }
 
 // SendResult is the result of an async send.
+//
+// When Err is nil, the caller owns Resp and must close Resp.Body.
 type SendResult struct {
 	Resp *http.Response
 	Err  error
@@ -89,6 +146,7 @@ type SendResult struct {
 
 // sendItem is a single queued message paired with its result channel.
 type sendItem struct {
+	ctx    context.Context
 	msg    *Message
 	result chan SendResult
 }
@@ -99,74 +157,91 @@ func New(webhookURL string) *Client {
 }
 
 // NewWithOptions creates a Client with custom options.
-// A background worker goroutine is started immediately to process the send queue.
+// A background worker goroutine is started immediately to process the send
+// queue; call Close to stop it.
+//
+// If webhookURL or opts.ProxyURL is invalid, the Client is still returned but
+// every request fails with the corresponding error.
 func NewWithOptions(webhookURL string, opts ClientOptions) *Client {
-	if opts.MaxRetries <= 0 {
-		opts.MaxRetries = 5
-	}
-	if opts.RateLimitBuffer <= 0 {
-		opts.RateLimitBuffer = 200 * time.Millisecond
-	}
-	if opts.DefaultWait <= 0 {
-		opts.DefaultWait = 1 * time.Second
-	}
-	if opts.HTTPTimeout <= 0 {
-		opts.HTTPTimeout = 15 * time.Second
-	}
-	if opts.QueueBuffer <= 0 {
-		opts.QueueBuffer = 100
-	}
-	if opts.UserAgent == "" {
-		opts.UserAgent = "discord-webhook-go/1.0"
-	}
+	opts = opts.withDefaults()
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 100
 	transport.MaxIdleConnsPerHost = 10
 	transport.IdleConnTimeout = 90 * time.Second
 
-	if opts.ProxyURL != "" {
-		if proxyURL, err := url.Parse(opts.ProxyURL); err == nil {
+	c := &Client{
+		httpClient: &http.Client{Transport: transport, Timeout: opts.HTTPTimeout},
+		opts:       opts,
+		queue:      make(chan *sendItem, opts.QueueBuffer),
+		done:       make(chan struct{}),
+	}
+
+	base, err := parseWebhookURL(webhookURL)
+	if err != nil {
+		c.initErr = err
+	}
+	c.baseURL = base
+
+	if opts.ProxyURL != "" && c.initErr == nil {
+		proxyURL, err := url.Parse(opts.ProxyURL)
+		if err != nil {
+			c.initErr = fmt.Errorf("discordwebhook: invalid proxy URL: %w", err)
+		} else {
 			transport.Proxy = http.ProxyURL(proxyURL)
 		}
 	}
 
-	c := &Client{
-		httpClient: &http.Client{Transport: transport, Timeout: opts.HTTPTimeout},
-		url:        webhookURL,
-		opts:       opts,
-		itemCh:     make(chan *sendItem, opts.QueueBuffer),
-	}
-
-	c.wg.Add(1)
 	go c.worker()
-
 	return c
+}
+
+// parseWebhookURL validates that raw is an absolute http(s) URL.
+func parseWebhookURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("discordwebhook: invalid webhook URL: %w", err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("discordwebhook: invalid webhook URL %q: must be an absolute http(s) URL", raw)
+	}
+	return u, nil
 }
 
 // ── Public API: Send ─────────────────────────────────────────
 
 // Send queues a message and blocks until it is sent (or fails after retries).
 // Rate limits and retries are handled automatically by the internal worker.
+//
+// On success the caller must close the response body.
 func (c *Client) Send(msg *Message) (*http.Response, error) {
-	r := <-c.SendAsync(msg)
-	return r.Resp, r.Err
+	return c.SendContext(context.Background(), msg)
 }
 
-// SendAsync queues a message and returns immediately with a result channel.
-// The channel receives exactly one SendResult when the message is sent (or fails).
-// This is the non-blocking variant — use it for high-volume sending.
-func (c *Client) SendAsync(msg *Message) <-chan SendResult {
-	ch := make(chan SendResult, 1)
-	if c.closed.Load() {
-		ch <- SendResult{Err: errors.New("client is closed")}
-		return ch
+// SendContext is like Send but gives up when ctx is done. A message whose
+// context is canceled while still in the queue is skipped by the worker.
+func (c *Client) SendContext(ctx context.Context, msg *Message) (*http.Response, error) {
+	ch := c.enqueue(ctx, msg)
+	select {
+	case r := <-ch:
+		return r.Resp, r.Err
+	case <-ctx.Done():
+		// The worker always delivers exactly one result; make sure a
+		// late successful response does not leak its connection.
+		go func() {
+			if r := <-ch; r.Resp != nil {
+				drainAndClose(r.Resp.Body)
+			}
+		}()
+		return nil, ctx.Err()
 	}
+}
 
-	item := &sendItem{msg: msg, result: ch}
-	c.depth.Add(1)
-	c.itemCh <- item
-	return ch
+// SendAsync queues a message and returns a result channel.
+// The channel receives exactly one SendResult when the message is sent (or
+// fails). SendAsync only blocks when the queue is full.
+func (c *Client) SendAsync(msg *Message) <-chan SendResult {
+	return c.enqueue(context.Background(), msg)
 }
 
 // SendContent sends a simple text message (blocks until sent).
@@ -179,78 +254,151 @@ func (c *Client) SendEmbed(embed *Embed) (*http.Response, error) {
 	return c.Send(&Message{Embeds: []*Embed{embed}})
 }
 
-// SendBatch sends multiple messages and waits for all to complete.
-// Returns a slice of errors (nil for successful sends).
+// SendBatch sends multiple messages in order and waits for all to complete.
+// It returns one error per message (nil for successful sends). Response
+// bodies are closed automatically.
 func (c *Client) SendBatch(msgs []*Message) []error {
-	errs := make([]error, len(msgs))
-	var wg sync.WaitGroup
+	chans := make([]<-chan SendResult, len(msgs))
 	for i, msg := range msgs {
-		wg.Add(1)
-		go func(idx int, m *Message) {
-			defer wg.Done()
-			r := <-c.SendAsync(m)
-			errs[idx] = r.Err
-		}(i, msg)
+		chans[i] = c.SendAsync(msg)
 	}
-	wg.Wait()
+	errs := make([]error, len(msgs))
+	for i, ch := range chans {
+		r := <-ch
+		errs[i] = r.Err
+		if r.Resp != nil {
+			drainAndClose(r.Resp.Body)
+		}
+	}
 	return errs
 }
 
+// enqueue pushes msg onto the worker queue and returns its result channel.
+func (c *Client) enqueue(ctx context.Context, msg *Message) <-chan SendResult {
+	ch := make(chan SendResult, 1)
+	fail := func(err error) <-chan SendResult {
+		msg.closeFiles()
+		c.failed.Add(1)
+		ch <- SendResult{Err: err}
+		return ch
+	}
+
+	if msg == nil {
+		return fail(ErrNilMessage)
+	}
+	if c.initErr != nil {
+		return fail(c.initErr)
+	}
+
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return fail(ErrClientClosed)
+	}
+
+	c.depth.Add(1)
+	select {
+	case c.queue <- &sendItem{ctx: ctx, msg: msg, result: ch}:
+		return ch
+	case <-ctx.Done():
+		c.depth.Add(-1)
+		return fail(ctx.Err())
+	}
+}
+
 // ── Public API: Edit / Delete / Get ──────────────────────────
-// These bypass the queue and go directly to Discord.
+// These bypass the queue and go directly to Discord, but still share the
+// client's rate limit state.
 
 // Edit edits a previously sent message by its ID.
 func (c *Client) Edit(messageID string, msg *Message) (*http.Response, error) {
-	if messageID == "" {
-		return nil, errors.New("messageID is required")
+	return c.EditContext(context.Background(), messageID, msg)
+}
+
+// EditContext is like Edit with a context.
+func (c *Client) EditContext(ctx context.Context, messageID string, msg *Message) (*http.Response, error) {
+	if msg == nil {
+		return nil, ErrNilMessage
 	}
-	return c.doWithRetries(c.url+"/messages/"+messageID, http.MethodPatch, msg)
+	if err := validateMessageID(messageID); err != nil {
+		msg.closeFiles()
+		return nil, err
+	}
+	return c.execute(ctx, http.MethodPatch, c.endpoint("/messages/"+messageID, msg.ThreadID, false), msg)
 }
 
 // Delete deletes a previously sent message by its ID.
 func (c *Client) Delete(messageID string) (*http.Response, error) {
-	if messageID == "" {
-		return nil, errors.New("messageID is required")
+	return c.DeleteContext(context.Background(), messageID)
+}
+
+// DeleteContext is like Delete with a context.
+func (c *Client) DeleteContext(ctx context.Context, messageID string) (*http.Response, error) {
+	if err := validateMessageID(messageID); err != nil {
+		return nil, err
 	}
-	return c.doWithRetries(c.url+"/messages/"+messageID, http.MethodDelete, nil)
+	return c.execute(ctx, http.MethodDelete, c.endpoint("/messages/"+messageID, "", false), nil)
 }
 
 // Get retrieves a previously sent message by its ID.
 func (c *Client) Get(messageID string) (*http.Response, error) {
-	if messageID == "" {
-		return nil, errors.New("messageID is required")
+	return c.GetContext(context.Background(), messageID)
+}
+
+// GetContext is like Get with a context.
+func (c *Client) GetContext(ctx context.Context, messageID string) (*http.Response, error) {
+	if err := validateMessageID(messageID); err != nil {
+		return nil, err
 	}
-	return c.doWithRetries(c.url+"/messages/"+messageID, http.MethodGet, nil)
+	return c.execute(ctx, http.MethodGet, c.endpoint("/messages/"+messageID, "", false), nil)
+}
+
+// validateMessageID checks that id is a Discord snowflake. This also
+// prevents path traversal through user-supplied IDs.
+func validateMessageID(id string) error {
+	if id == "" {
+		return ErrInvalidMessageID
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return fmt.Errorf("%w: %q", ErrInvalidMessageID, id)
+		}
+	}
+	return nil
 }
 
 // ── Public API: lifecycle ────────────────────────────────────
 
-// Close stops the background worker after processing all pending messages.
+// Close stops accepting new messages and blocks until every queued message
+// has been processed. It is safe to call Close multiple times.
 func (c *Client) Close() {
-	if c.closed.Swap(true) {
-		return
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		close(c.queue)
 	}
-	close(c.itemCh)
-	c.wg.Wait()
+	c.mu.Unlock()
+	<-c.done
 }
 
 // Stats returns current client statistics.
 func (c *Client) Stats() ClientStats {
-	c.statsMu.Lock()
-	defer c.statsMu.Unlock()
-	s := c.stats
-	s.QueueDepth = c.depth.Load()
-	return s
+	return ClientStats{
+		TotalSent:        c.sent.Load(),
+		TotalFailed:      c.failed.Load(),
+		TotalRateLimited: c.rateLimited.Load(),
+		QueueDepth:       c.depth.Load(),
+	}
 }
 
 // ── Internal: worker ─────────────────────────────────────────
 
 // worker is the background goroutine that reads from the send queue and
-// processes each item sequentially. It exits when the channel is closed
-// by Close.
+// processes each item sequentially. It exits when the queue is closed by
+// Close.
 func (c *Client) worker() {
-	defer c.wg.Done()
-	for item := range c.itemCh {
+	defer close(c.done)
+	for item := range c.queue {
 		c.depth.Add(-1)
 		c.process(item)
 	}
@@ -259,293 +407,45 @@ func (c *Client) worker() {
 // process sends a single queued item through the retry loop, updates stats,
 // and delivers the result on the item's result channel.
 func (c *Client) process(item *sendItem) {
-	resp, err := c.doWithRetries(c.url+"?wait=true", http.MethodPost, item.msg)
-
-	if err != nil {
-		c.statsMu.Lock()
-		c.stats.TotalFailed++
-		c.statsMu.Unlock()
-		item.result <- SendResult{Err: err}
-		return
+	var res SendResult
+	if err := item.ctx.Err(); err != nil {
+		item.msg.closeFiles()
+		res.Err = err
+	} else {
+		res.Resp, res.Err = c.execute(item.ctx, http.MethodPost, c.endpoint("", item.msg.ThreadID, true), item.msg) //nolint:bodyclose // handed to the caller
 	}
 
-	if resp.StatusCode == 429 {
-		c.statsMu.Lock()
-		c.stats.TotalRateLimited++
-		c.statsMu.Unlock()
+	if res.Err != nil {
+		c.failed.Add(1)
+	} else {
+		c.sent.Add(1)
 	}
-
-	c.statsMu.Lock()
-	c.stats.TotalSent++
-	c.statsMu.Unlock()
-
-	item.result <- SendResult{Resp: resp}
+	item.result <- res
 }
 
-// ── Internal: retry loop ─────────────────────────────────────
-
-// doWithRetries executes an HTTP request up to MaxRetries times. It sleeps
-// proactively when rate limited (based on X-RateLimit-* headers), retries
-// on 429 and 5xx responses, and returns the first successful response.
-func (c *Client) doWithRetries(reqURL, method string, msg *Message) (*http.Response, error) {
-	var lastErr error
-	var lastStatus int
-
-	for attempt := 0; attempt <= c.opts.MaxRetries; attempt++ {
-		c.rl.waitIfNeeded(c.opts.RateLimitBuffer)
-
-		resp, err := c.doRequest(reqURL, method, msg)
-		if err != nil {
-			lastErr = err
-			c.rl.sleep(c.opts.DefaultWait)
-			continue
-		}
-
-		c.rl.update(resp.Header)
-
-		if resp.StatusCode == 429 {
-			lastStatus = resp.StatusCode
-			retryAfter := c.parseRetryAfter(resp)
-			resp.Body.Close()
-			c.rl.sleep(retryAfter + c.opts.RateLimitBuffer/2)
-			continue
-		}
-
-		if resp.StatusCode >= 500 {
-			lastStatus = resp.StatusCode
-			resp.Body.Close()
-			c.rl.sleep(c.opts.DefaultWait)
-			continue
-		}
-
-		return resp, nil
+// endpoint builds a request URL from the webhook URL, keeping any query
+// parameters already present on it.
+func (c *Client) endpoint(path, threadID string, wait bool) string {
+	if c.baseURL == nil {
+		return ""
 	}
-
-	if lastErr != nil {
-		return nil, fmt.Errorf("after %d retries: %w", c.opts.MaxRetries, lastErr)
+	u := *c.baseURL
+	u.Path = trimTrailingSlash(u.Path) + path
+	u.RawPath = ""
+	q := u.Query()
+	if wait {
+		q.Set("wait", "true")
 	}
-	return nil, fmt.Errorf("after %d retries, last status: %d", c.opts.MaxRetries, lastStatus)
+	if threadID != "" {
+		q.Set("thread_id", threadID)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
-// ── Internal: HTTP requests ──────────────────────────────────
-
-// doRequest dispatches to doMultipart when the message has file attachments,
-// or doJSON otherwise.
-func (c *Client) doRequest(reqURL, method string, msg *Message) (*http.Response, error) {
-	if msg != nil && msg.hasFiles() {
-		return c.doMultipart(reqURL, method, msg)
+func trimTrailingSlash(s string) string {
+	for len(s) > 0 && s[len(s)-1] == '/' {
+		s = s[:len(s)-1]
 	}
-	return c.doJSON(reqURL, method, msg)
-}
-
-// doJSON sends a request with a JSON body. If msg is nil the body is empty
-// (used for DELETE and GET).
-func (c *Client) doJSON(reqURL, method string, msg *Message) (*http.Response, error) {
-	var body io.Reader
-	if msg != nil {
-		data, err := json.Marshal(msg)
-		if err != nil {
-			return nil, fmt.Errorf("marshaling message: %w", err)
-		}
-		body = strings.NewReader(string(data))
-	}
-
-	req, err := http.NewRequest(method, reqURL, body)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", c.opts.UserAgent)
-	return c.httpClient.Do(req)
-}
-
-// doMultipart sends a request using multipart/form-data encoding. The
-// "payload_json" part contains the serialized message (with attachment
-// metadata), and each file is streamed as a separate part named
-// "files[n]". A pipe is used so that the body is streamed without
-// buffering the entire multipart payload in memory.
-func (c *Client) doMultipart(reqURL, method string, msg *Message) (*http.Response, error) {
-	pr, pw := io.Pipe()
-	writer := multipart.NewWriter(pw)
-
-	go func() {
-		defer pw.Close()
-
-		// attMeta is the JSON metadata for each file attachment, sent
-		// inside the payload_json part to map file indices to filenames
-		// and descriptions.
-		type attMeta struct {
-			ID          string `json:"id"`
-			Filename    string `json:"filename"`
-			Description string `json:"description,omitempty"`
-		}
-
-		var metas []attMeta
-		fileIdx := 0
-		for _, att := range msg.Attachments {
-			if att.reader == nil {
-				continue
-			}
-			metas = append(metas, attMeta{
-				ID:          strconv.Itoa(fileIdx),
-				Filename:    att.Filename,
-				Description: att.Description,
-			})
-			fileIdx++
-		}
-
-		msgCopy := *msg
-		msgCopy.Attachments = nil
-
-		rawData, err := json.Marshal(msgCopy)
-		if err != nil {
-			pw.CloseWithError(err)
-			return
-		}
-
-		if len(metas) > 0 {
-			var raw map[string]json.RawMessage
-			if err := json.Unmarshal(rawData, &raw); err != nil {
-				pw.CloseWithError(err)
-				return
-			}
-			metaBytes, _ := json.Marshal(metas)
-			raw["attachments"] = metaBytes
-			rawData, _ = json.Marshal(raw)
-		}
-
-		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", `form-data; name="payload_json"`)
-		h.Set("Content-Type", "application/json")
-		part, err := writer.CreatePart(h)
-		if err != nil {
-			pw.CloseWithError(err)
-			return
-		}
-		if _, err := part.Write(rawData); err != nil {
-			pw.CloseWithError(err)
-			return
-		}
-
-		fileIdx = 0
-		for _, att := range msg.Attachments {
-			if att.reader == nil {
-				continue
-			}
-
-			if att.shouldClose {
-				if closer, ok := att.reader.(io.Closer); ok {
-					defer closer.Close()
-				}
-			}
-
-			fieldName := "files[" + strconv.Itoa(fileIdx) + "]"
-			part, err := writer.CreateFormFile(fieldName, att.Filename)
-			if err != nil {
-				pw.CloseWithError(err)
-				return
-			}
-			if _, err := io.Copy(part, att.reader); err != nil {
-				pw.CloseWithError(err)
-				return
-			}
-			fileIdx++
-		}
-
-		writer.Close()
-	}()
-
-	req, err := http.NewRequest(method, reqURL, pr)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	req.Header.Set("User-Agent", c.opts.UserAgent)
-	return c.httpClient.Do(req)
-}
-
-// parseRetryAfter reads the JSON body of a 429 response and extracts the
-// "retry_after" field (in seconds). If the body cannot be parsed or the
-// value is non-positive, DefaultWait is returned instead.
-func (c *Client) parseRetryAfter(resp *http.Response) time.Duration {
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return c.opts.DefaultWait
-	}
-
-	var rlBody struct {
-		RetryAfter float64 `json:"retry_after"`
-	}
-	if err := json.Unmarshal(body, &rlBody); err != nil {
-		return c.opts.DefaultWait
-	}
-	if rlBody.RetryAfter <= 0 {
-		return c.opts.DefaultWait
-	}
-	return time.Duration(rlBody.RetryAfter * float64(time.Second))
-}
-
-// ── Attachment ───────────────────────────────────────────────
-
-// Attachment represents a file attached to a message.
-type Attachment struct {
-	// ID is used when editing to identify existing attachments to keep.
-	ID string `json:"id,omitempty"`
-
-	// Filename is the file name shown in Discord.
-	Filename string `json:"filename,omitempty"`
-
-	// Description is optional alt text.
-	Description string `json:"description,omitempty"`
-
-	// reader provides the file content. It is unexported so it is not
-	// included in JSON serialization.
-	reader io.Reader
-
-	// shouldClose indicates whether the library should close reader
-	// after the upload completes.
-	shouldClose bool
-}
-
-// NewAttachmentFromBytes creates an attachment from a byte slice.
-func NewAttachmentFromBytes(filename string, data []byte) *Attachment {
-	return &Attachment{
-		Filename:    filename,
-		reader:      strings.NewReader(string(data)),
-		shouldClose: false,
-	}
-}
-
-// NewAttachmentFromReader creates an attachment from an io.Reader.
-// The reader is NOT closed by the library.
-func NewAttachmentFromReader(filename string, r io.Reader) *Attachment {
-	return &Attachment{
-		Filename:    filename,
-		reader:      r,
-		shouldClose: false,
-	}
-}
-
-// NewAttachmentFromFile creates an attachment from a file path.
-// The file is opened and closed automatically.
-func NewAttachmentFromFile(path string) (*Attachment, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("opening file %q: %w", path, err)
-	}
-	return &Attachment{
-		Filename:    filepath.Base(path),
-		reader:      f,
-		shouldClose: true,
-	}, nil
-}
-
-// NewAttachmentFromFileWithDescription creates an attachment from a file path with alt text.
-func NewAttachmentFromFileWithDescription(path, description string) (*Attachment, error) {
-	att, err := NewAttachmentFromFile(path)
-	if err != nil {
-		return nil, err
-	}
-	att.Description = description
-	return att, nil
+	return s
 }

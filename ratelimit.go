@@ -1,15 +1,15 @@
 package discordwebhook
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"sync"
 	"time"
 )
 
-// rateLimitState tracks the rate limit for a single webhook endpoint.
-// The Client serializes access, so no extra locking is needed beyond
-// protecting remaining/resetAt from concurrent reads in waitIfNeeded.
+// rateLimitState tracks the rate limit bucket of a single webhook. It is
+// shared by the queue worker and the direct Edit/Delete/Get calls.
 type rateLimitState struct {
 	mu        sync.Mutex
 	remaining int
@@ -40,30 +40,30 @@ func (r *rateLimitState) update(headers http.Header) {
 	}
 }
 
-// waitIfNeeded blocks until the rate limit reset time has passed (plus the
-// given buffer) if there are no remaining requests. After waiting, it resets
-// the state so the next request can proceed.
-func (r *rateLimitState) waitIfNeeded(buffer time.Duration) {
+// wait blocks until the rate limit reset time has passed (plus buffer) when
+// the bucket has no remaining requests, or until ctx is done. The lock is
+// not held while sleeping.
+func (r *rateLimitState) wait(ctx context.Context, buffer time.Duration) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if r.remaining > 0 || r.resetAt.IsZero() {
-		return
+		r.mu.Unlock()
+		return ctx.Err()
+	}
+	resetAt := r.resetAt
+	r.mu.Unlock()
+
+	if d := time.Until(resetAt); d > 0 {
+		if err := sleepCtx(ctx, d+buffer); err != nil {
+			return err
+		}
 	}
 
-	wait := time.Until(r.resetAt)
-	if wait > 0 {
-		time.Sleep(wait + buffer)
+	r.mu.Lock()
+	// Only reset if no newer response updated the bucket meanwhile.
+	if r.resetAt.Equal(resetAt) {
+		r.remaining = -1
+		r.resetAt = time.Time{}
 	}
-
-	r.remaining = -1
-	r.resetAt = time.Time{}
-}
-
-// sleep blocks for the given duration if it is positive. It is a no-op for
-// zero or negative durations.
-func (r *rateLimitState) sleep(d time.Duration) {
-	if d > 0 {
-		time.Sleep(d)
-	}
+	r.mu.Unlock()
+	return ctx.Err()
 }
