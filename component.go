@@ -1,9 +1,15 @@
 package discordwebhook
 
-// Component represents a Discord message component such as a button or a
-// select menu. It is a raw map so that any component type can be constructed
-// without a rigid struct hierarchy.
-type Component map[string]interface{}
+// Component represents a Discord message component such as an action row,
+// a button or a select menu. It is a raw map so that any component type can
+// be constructed without a rigid struct hierarchy.
+type Component map[string]any
+
+// Component type constants.
+const (
+	ComponentTypeActionRow = 1
+	ComponentTypeButton    = 2
+)
 
 // ComponentEmoji represents an emoji displayed inside a component (e.g. on
 // a button label).
@@ -28,12 +34,24 @@ const (
 	ButtonLink = 5
 )
 
+// NewActionRow wraps components (up to 5 buttons) in an action row, which is
+// the top-level container Discord requires for buttons in Message.Components.
+func NewActionRow(components ...Component) Component {
+	if components == nil {
+		components = []Component{}
+	}
+	return Component{
+		"type":       ComponentTypeActionRow,
+		"components": components,
+	}
+}
+
 // NewButton creates a button component. Pass a customID for interactive
 // buttons (styles 1–4) or a url for link buttons (style 5). The emoji
 // argument is optional and may be nil.
 func NewButton(style int, label, customID, url string, emoji *ComponentEmoji, disabled bool) Component {
 	btn := Component{
-		"type":     2,
+		"type":     ComponentTypeButton,
 		"style":    style,
 		"label":    label,
 		"disabled": disabled,
@@ -48,4 +66,9 @@ func NewButton(style int, label, customID, url string, emoji *ComponentEmoji, di
 		btn["emoji"] = emoji
 	}
 	return btn
+}
+
+// NewLinkButton is a shortcut for a link button (ButtonLink style).
+func NewLinkButton(label, url string) Component {
+	return NewButton(ButtonLink, label, "", url, nil, false)
 }

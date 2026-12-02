@@ -23,6 +23,12 @@
 //	    })
 //	}
 //
+// # Errors
+//
+// Non-2xx responses are returned as *APIError. 429, 5xx and network errors
+// are retried with backoff before giving up; other 4xx errors are returned
+// immediately. When an error is nil, the caller must close the response body.
+//
 // See the README for full usage examples including embeds, attachments,
 // batch sending, and proxy support.
 package discordwebhook

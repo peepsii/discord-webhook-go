@@ -1,9 +1,5 @@
 package discordwebhook
 
-import (
-	"encoding/json"
-)
-
 // Message represents a Discord webhook message payload.
 type Message struct {
 	// Content is the message text (max 2000 chars).
@@ -24,7 +20,8 @@ type Message struct {
 	// AllowedMentions controls which mentions are processed.
 	AllowedMentions *AllowedMentions `json:"allowed_mentions,omitempty"`
 
-	// Components is a list of message components (buttons, select menus).
+	// Components is a list of message components (action rows, buttons,
+	// select menus).
 	Components []Component `json:"components,omitempty"`
 
 	// Attachments is metadata for files sent via multipart.
@@ -37,21 +34,32 @@ type Message struct {
 	// ThreadName creates a new thread in a forum channel.
 	ThreadName string `json:"thread_name,omitempty"`
 
-	// ThreadID sends the message to a specific thread.
-	ThreadID string `json:"thread_id,omitempty"`
+	// ThreadID sends (or edits) the message in a specific thread. Discord
+	// expects it as a query parameter, so it is not part of the JSON body.
+	ThreadID string `json:"-"`
 }
 
-// hasFiles returns true if any attachment has an actual file reader.
+// hasFiles reports whether any attachment has file content to upload.
 func (m *Message) hasFiles() bool {
 	if m == nil {
 		return false
 	}
 	for _, a := range m.Attachments {
-		if a.reader != nil {
+		if a != nil && a.reader != nil {
 			return true
 		}
 	}
 	return false
+}
+
+// closeFiles closes the files the library opened for this message.
+func (m *Message) closeFiles() {
+	if m == nil {
+		return
+	}
+	for _, a := range m.Attachments {
+		a.close()
+	}
 }
 
 // AllowedMentions controls which mentions are processed in the message.
@@ -69,6 +77,19 @@ type AllowedMentions struct {
 	RepliedUser bool `json:"replied_user,omitempty"`
 }
 
+// Allowed mention types for AllowedMentions.Parse.
+const (
+	MentionRoles    = "roles"
+	MentionUsers    = "users"
+	MentionEveryone = "everyone"
+)
+
+// NoMentions returns an AllowedMentions that suppresses every mention
+// (@everyone, roles and users) in the message.
+func NoMentions() *AllowedMentions {
+	return &AllowedMentions{Parse: []string{}}
+}
+
 // Message flag constants. Multiple flags can be combined with bitwise OR.
 const (
 	// FlagSuppressEmbeds prevents embeds from being rendered.
@@ -79,10 +100,3 @@ const (
 	// FlagIsComponentV2 enables the Components V2 layout system.
 	FlagIsComponentV2 = 1 << 15
 )
-
-// MarshalJSON implements json.Marshaler. It uses a type alias to avoid
-// infinite recursion.
-func (m *Message) MarshalJSON() ([]byte, error) {
-	type Alias Message
-	return json.Marshal((*Alias)(m))
-}
